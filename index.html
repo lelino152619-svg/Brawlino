@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arena Brawl</title>
+<style>
+  :root { color-scheme: dark; --bg:#14161c; --card:#1e222b; --fg:#e8e8ee; --acc:#e8a33d; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; overflow:hidden; }
+  canvas { display:block; width:100vw; height:100vh; }
+  .panel { position:fixed; inset:0; margin:auto; width:min(440px,92vw); height:fit-content; max-height:92vh; overflow:auto;
+           background:var(--card); padding:20px; border-radius:12px; display:flex; flex-direction:column; gap:10px; }
+  .hidden { display:none !important; }
+  h1,h2 { margin:0 0 4px; color:var(--acc); }
+  input, select, textarea, button { font:inherit; padding:9px 11px; border-radius:8px; border:1px solid #3a4050; background:#12151b; color:var(--fg); }
+  button { background:var(--acc); color:#111; border:0; cursor:pointer; font-weight:600; }
+  button.alt { background:#2c3342; color:var(--fg); }
+  .row { display:flex; gap:8px; } .row > * { flex:1; min-width:0; }
+  ul { margin:0; padding-left:18px; }
+  #err { color:#ff7b7b; min-height:1.2em; font-size:.9em; }
+  .keyrow { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .keyrow button { flex:0 0 120px; }
+  small { opacity:.7; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="menu" class="panel">
+  <h1>Arena Brawl</h1>
+  <input id="name" placeholder="Ton pseudo" maxlength="16">
+  <button id="create">Créer une partie</button>
+  <div class="row"><input id="code" placeholder="Code du salon" maxlength="4"><button id="join">Rejoindre</button></div>
+  <button class="alt" id="keysBtn">Configurer les touches</button>
+  <div id="err"></div>
+</div>
+
+<div id="lobby" class="panel hidden">
+  <h2>Salon <span id="rc"></span></h2>
+  <small>Partage ce code à tes amis.</small>
+  <ul id="plist"></ul>
+  <label>Personnage <select id="char"></select></label>
+  <div id="hostbox">
+    <div class="row">
+      <label>Map <select id="map"></select></label>
+      <label>Joueurs max <input id="max" type="number" min="2" max="12" value="8"></label>
+    </div>
+    <details><summary>Map personnalisée (JSON)</summary>
+      <textarea id="custom" rows="6" placeholder='{"w":1600,"h":900,"platforms":[{"x":0,"y":820,"w":1600,"h":80}]}' style="width:100%"></textarea>
+    </details>
+    <button id="start" style="width:100%;margin-top:8px">Lancer la partie (FFA)</button>
+  </div>
+  <small id="wait" class="hidden">En attente de l'hôte…</small>
+  <button class="alt" id="keysBtn2">Touches</button>
+  <button class="alt" id="leave">Quitter</button>
+</div>
+
+<div id="keysPanel" class="panel hidden">
+  <h2>Touches</h2>
+  <small>Clic droit = attaque, clic gauche (maintenu) = protection. Flèches / Espace marchent toujours.</small>
+  <div id="keyList"></div>
+  <button id="keysClose">Fermer</button>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const cv = $('c'), ctx = cv.getContext('2d');
+let ws, room = null, CHARS = {}, MAPS = [], map = null, playing = false;
+
+// ---------- Touches configurables ----------
+const DEFAULT_BINDS = {
+  left:   { code:'KeyA',  label:'Q', name:'Gauche' },
+  right:  { code:'KeyD',  label:'D', name:'Droite' },
+  jump:   { code:'KeyW',  label:'Z', name:'Saut' },
+  skill1: { code:'Digit1', label:'1', name:'Capacité 1' },
+  skill2: { code:'Digit2', label:'2', name:'Capacité 2' },
+  skill3: { code:'Digit3', label:'3', name:'Capacité 3' },
+  ult:    { code:'KeyR',  label:'R', name:'Ultime' },
+};
+let binds = structuredClone(DEFAULT_BINDS);
+try { const s = JSON.parse(localStorage.getItem('binds')); if (s) for (const k in binds) if (s[k]) binds[k] = { ...binds[k], ...s[k] }; } catch {}
+let rebinding = null;
+function renderKeys() {
+  $('keyList').innerHTML = '';
+  for (const k in binds) {
+    const row = document.createElement('div'); row.className = 'keyrow';
+    row.innerHTML = `<span>${binds[k].name}</span>`;
+    const b = document.createElement('button'); b.className = 'alt';
+    b.textContent = rebinding === k ? 'Appuie…' : binds[k].label;
+    b.onclick = () => { rebinding = k; renderKeys(); };
+    row.appendChild(b); $('keyList').appendChild(row);
+  }
+}
+let keysFrom = 'menu';
+const openKeys = (from) => { keysFrom = from; $(from).classList.add('hidden'); $('keysPanel').classList.remove('hidden'); renderKeys(); };
+$('keysBtn').onclick = () => openKeys('menu');
+$('keysBtn2').onclick = () => openKeys('lobby');
+$('keysClose').onclick = () => { rebinding = null; $('keysPanel').classList.add('hidden'); $(keysFrom).classList.remove('hidden'); };
+
+// ---------- Réseau ----------
+function connect(cb) {
+  if (ws && ws.readyState === 1) return cb();
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = cb;
+  ws.onmessage = (e) => onMsg(JSON.parse(e.data));
+  ws.onclose = () => { $('err').textContent = 'Connexion perdue.'; showOnly('menu'); playing = false; };
+}
+const tx = (o) => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+function showOnly(id) { for (const p of ['menu', 'lobby']) $(p).classList.toggle('hidden', p !== id); }
+
+$('create').onclick = () => connect(() => tx({ t: 'create', name: $('name').value }));
+$('join').onclick = () => connect(() => tx({ t: 'join', name: $('name').value, code: $('code').value }));
+$('leave').onclick = () => { tx({ t: 'leave' }); room = null; showOnly('menu'); };
+$('start').onclick = () => tx({ t: 'start' });
+$('char').onchange = () => tx({ t: 'char', id: $('char').value });
+const sendSettings = () => tx({ t: 'settings', settings: { map: $('map').value, max: $('max').value, custom: $('custom').value } });
+['map', 'max', 'custom'].forEach((id) => $(id).onchange = sendSettings);
+
+// ---------- État du jeu ----------
+let snap = null, disp = {}, effects = [], banner = '', bannerUntil = 0;
+const sprites = {}, audioCache = {};
+
+function onMsg(m) {
+  if (m.t === 'hello') _me = m.id;
+  if (m.t === 'err') $('err').textContent = m.msg;
+  if (m.t === 'room') {
+    room = m;
+    $('rc').textContent = m.code;
+    $('plist').innerHTML = m.members.map((x) => `<li>${x.name}${x.id === m.host ? ' 👑' : ''} <small>(${CHARS[x.char]?.name || x.char})</small></li>`).join('');
+    const host = m.host === meId();
+    $('hostbox').classList.toggle('hidden', !host); $('wait').classList.toggle('hidden', host);
+    if (m.state === 'lobby') { playing = false; showOnly('lobby'); }
+    if (host) return;
+    $('map').value = m.settings.map; $('max').value = m.settings.max;
+  }
+  if (m.t === 'start') {
+    map = m.map; playing = true; disp = {}; effects = []; snap = null;
+    $('menu').classList.add('hidden'); $('lobby').classList.add('hidden');
+    for (const id of m.chars) loadChar(CHARS[id]);
+  }
+  if (m.t === 's') {
+    snap = m;
+    for (const e of m.ev) handleEvent(e);
+  }
+  if (m.t === 'end') { banner = m.winner ? `🏆 ${m.winner} gagne !` : 'Égalité'; bannerUntil = performance.now() + 4500; }
+}
+let _me = null; // notre id, envoyé par le serveur ('hello')
+function meId() { return _me; }
+
+function loadChar(c) {
+  if (!c || sprites[c.id] !== undefined) return;
+  sprites[c.id] = null;
+  if (c.sprite && c.sprite.src) { const img = new Image(); img.onload = () => sprites[c.id] = img; img.src = c.sprite.src; }
+  for (const k in (c.sounds || {})) audioCache[c.id + ':' + k] = new Audio(c.sounds[k]);
+}
+function playSfx(charId, id) {
+  const a = audioCache[charId + ':' + id]; if (!a) return;
+  const n = a.cloneNode(); n.volume = 0.6; n.play().catch(() => {});
+}
+function handleEvent(e) {
+  const t = performance.now();
+  if (e.k === 'sfx') playSfx(e.char, e.id);
+  else if (e.k === 'hit') effects.push({ type: 'txt', x: e.x, y: e.y, text: '-' + e.d, color: '#ff6b6b', t });
+  else if (e.k === 'heal') effects.push({ type: 'txt', x: e.x, y: e.y, text: '+' + e.d, color: '#6bff9b', t });
+  else if (e.k === 'wave') effects.push({ type: 'wave', x: e.x, y: e.y, r: e.r, t });
+  else if (e.k === 'ko') effects.push({ type: 'banner', text: e.by ? `${e.by} ➜ ${e.name}` : `${e.name} est tombé`, t });
+}
+
+// ---------- Entrées ----------
+const held = { l: 0, r: 0, j: 0, sec: 0 };
+let press = [], aim = { x: 0, y: 0 }, view = { s: 1, ox: 0, oy: 0 };
+const codeToKey = () => {
+  const m = {};
+  m[binds.left.code] = 'l'; m['ArrowLeft'] = 'l';
+  m[binds.right.code] = 'r'; m['ArrowRight'] = 'r';
+  m[binds.jump.code] = 'j'; m['ArrowUp'] = 'j'; m['Space'] = 'j';
+  return m;
+};
+addEventListener('keydown', (e) => {
+  if (rebinding) {
+    e.preventDefault();
+    binds[rebinding] = { ...binds[rebinding], code: e.code, label: (e.key.length === 1 ? e.key.toUpperCase() : e.code) };
+    localStorage.setItem('binds', JSON.stringify(binds)); rebinding = null; renderKeys(); return;
+  }
+  if (!playing || e.repeat) return;
+  const mv = codeToKey()[e.code]; if (mv) { held[mv] = 1; e.preventDefault(); }
+  for (const k of ['skill1', 'skill2', 'skill3', 'ult']) if (e.code === binds[k].code) press.push(k);
+});
+addEventListener('keyup', (e) => { const mv = codeToKey()[e.code]; if (mv) held[mv] = 0; });
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+cv.addEventListener('mousedown', (e) => { if (!playing) return; if (e.button === 2) press.push('primary'); if (e.button === 0) held.sec = 1; });
+addEventListener('mouseup', (e) => { if (e.button === 0) held.sec = 0; });
+cv.addEventListener('mousemove', (e) => { aim = { x: (e.clientX - view.ox) / view.s, y: (e.clientY - view.oy) / view.s }; });
+setInterval(() => {
+  if (!playing) return;
+  tx({ t: 'in', i: { ...held, ax: aim.x, ay: aim.y }, press });
+  press = [];
+}, 1000 / 30);
+
+// ---------- Rendu ----------
+function resize() { cv.width = innerWidth * devicePixelRatio; cv.height = innerHeight * devicePixelRatio; }
+addEventListener('resize', resize); resize();
+
+function drawPlayer(p, t) {
+  const d = disp[p.id] || (disp[p.id] = { x: p.x, y: p.y });
+  d.x += (p.x - d.x) * 0.5; d.y += (p.y - d.y) * 0.5;
+  const c = CHARS[p.c], img = sprites[p.c];
+  ctx.save();
+  if (!p.al) ctx.globalAlpha = 0.25;
+  if (img && c.sprite) {
+    const s = c.sprite, an = s.anims[p.a] || s.anims.idle || { row: 0, frames: 1, fps: 1 };
+    const fr = Math.floor(t / 1000 * an.fps) % an.frames;
+    ctx.translate(d.x + p.w / 2, d.y + p.h / 2); ctx.scale(p.f, 1);
+    ctx.drawImage(img, fr * s.frameW, an.row * s.frameH, s.frameW, s.frameH, -p.w / 2 * (s.frameW / c.size.w), -p.h / 2 * (s.frameH / c.size.h), p.w * (s.frameW / c.size.w), p.h * (s.frameH / c.size.h));
+  } else {
+    ctx.fillStyle = c ? c.color : '#888'; ctx.fillRect(d.x, d.y, p.w, p.h);
+    ctx.fillStyle = '#111'; ctx.fillRect(d.x + p.w / 2 + p.f * p.w * 0.2 - 3, d.y + p.h * 0.18, 6, 6);
+    if (p.g) { ctx.strokeStyle = '#5ab0ff'; ctx.lineWidth = 4; ctx.strokeRect(d.x - 4, d.y - 4, p.w + 8, p.h + 8); }
+    if (p.a === 'stun') { ctx.fillStyle = '#ffe14d'; ctx.font = '20px sans-serif'; ctx.fillText('★ ★', d.x, d.y - 14); }
+  }
+  ctx.restore();
+  // pseudo + barre de vie
+  ctx.fillStyle = '#fff'; ctx.font = '14px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText(p.n, d.x + p.w / 2, d.y - 18);
+  ctx.fillStyle = '#400'; ctx.fillRect(d.x, d.y - 12, p.w, 6);
+  ctx.fillStyle = '#4d4'; ctx.fillRect(d.x, d.y - 12, p.w * p.hp / p.mh, 6);
+}
+
+function drawHud(me, W, H) {
+  const c = CHARS[me.c]; if (!c) return;
+  const x0 = 20, y0 = H - 90;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#0008'; ctx.fillRect(x0, y0, 360, 70);
+  ctx.fillStyle = '#400'; ctx.fillRect(x0 + 10, y0 + 8, 340, 14);
+  ctx.fillStyle = '#4d4'; ctx.fillRect(x0 + 10, y0 + 8, 340 * me.hp / me.mh, 14);
+  ctx.fillStyle = '#223'; ctx.fillRect(x0 + 10, y0 + 26, 340, 8);
+  ctx.fillStyle = me.u >= c.ultCost ? '#ffd24d' : '#c07cff'; ctx.fillRect(x0 + 10, y0 + 26, 340 * me.u / c.ultCost, 8);
+  const slots = [['skill1', binds.skill1.label], ['skill2', binds.skill2.label], ['skill3', binds.skill3.label], ['ult', binds.ult.label]];
+  slots.forEach(([k, lab], i) => {
+    const x = x0 + 10 + i * 86, y = y0 + 38;
+    ctx.fillStyle = '#334'; ctx.fillRect(x, y, 80, 28);
+    const cd = me.cd[k] || 0, max = c.abilities[k]?.cooldown || 1;
+    if (cd > 0) { ctx.fillStyle = '#000a'; ctx.fillRect(x, y, 80 * cd / max, 28); }
+    if (k === 'ult' && me.u >= c.ultCost) { ctx.strokeStyle = '#ffd24d'; ctx.strokeRect(x, y, 80, 28); }
+    ctx.fillStyle = '#fff'; ctx.font = '11px sans-serif';
+    ctx.fillText(`[${lab}] ${c.abilities[k]?.name || ''}${cd ? ' ' + (cd / 1000).toFixed(0) + 's' : ''}`, x + 4, y + 18);
+  });
+}
+
+function frame(t) {
+  requestAnimationFrame(frame);
+  const W = cv.width, H = cv.height;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, W, H);
+  if (!playing || !map) return;
+  const dpr = devicePixelRatio;
+  const s = Math.min(W / map.w, H / map.h);
+  view = { s: s / dpr, ox: (W - map.w * s) / 2 / dpr, oy: (H - map.h * s) / 2 / dpr };
+  ctx.setTransform(s, 0, 0, s, (W - map.w * s) / 2, (H - map.h * s) / 2);
+  ctx.fillStyle = '#1b2030'; ctx.fillRect(0, 0, map.w, map.h);
+  ctx.fillStyle = '#4a5370';
+  for (const p of map.platforms) ctx.fillRect(p.x, p.y, p.w, p.h);
+  if (snap) {
+    for (const p of snap.p) drawPlayer(p, t);
+    // effets
+    effects = effects.filter((e) => t - e.t < 1500);
+    for (const e of effects) {
+      const a = (t - e.t) / 1000;
+      if (e.type === 'txt') { ctx.globalAlpha = Math.max(0, 1 - a); ctx.fillStyle = e.color; ctx.font = 'bold 22px sans-serif'; ctx.textAlign = 'center'; ctx.fillText(e.text, e.x, e.y - a * 50); ctx.globalAlpha = 1; }
+      if (e.type === 'wave') { ctx.globalAlpha = Math.max(0, 1 - a * 2); ctx.strokeStyle = '#fff'; ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(e.x, e.y, e.r * Math.min(1, a * 3), Math.PI, 0); ctx.stroke(); ctx.globalAlpha = 1; }
+    }
+    // HUD en pixels écran
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const me = snap.p.find((p) => p.id === _me);
+    if (me) drawHud(me, W, H);
+    let y = 30 * dpr; ctx.textAlign = 'right'; ctx.font = `${14 * dpr}px sans-serif`;
+    for (const e of effects) if (e.type === 'banner') { ctx.fillStyle = '#fff'; ctx.fillText(e.text, W - 20, y); y += 20 * dpr; }
+    if (t < bannerUntil) { ctx.textAlign = 'center'; ctx.font = `bold ${40 * dpr}px sans-serif`; ctx.fillStyle = '#ffd24d'; ctx.fillText(banner, W / 2, H / 3); }
+  }
+}
+requestAnimationFrame(frame);
+
+// ---------- Init ----------
+(async () => {
+  const chars = await (await fetch('/api/characters')).json();
+  chars.forEach((c) => CHARS[c.id] = c);
+  $('char').innerHTML = chars.map((c) => `<option value="${c.id}">${c.name}</option>`).join('');
+  MAPS = await (await fetch('/api/maps')).json();
+  $('map').innerHTML = MAPS.map((m) => `<option>${m}</option>`).join('');
+  $('name').value = localStorage.getItem('name') || '';
+  $('name').onchange = () => localStorage.setItem('name', $('name').value);
+})();
+</script>
+</body>
+</html>
